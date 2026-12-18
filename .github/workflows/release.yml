@@ -1,0 +1,114 @@
+name: Build & Release GhastLauncher
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish GitHub Release'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Windows x64 (GhastLauncher.exe)
+    runs-on: windows-latest
+    outputs:
+      artifact_id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build GhastLauncher.exe (release, locked)
+        run: cargo build --release --locked
+
+      - name: Generate SHA-256 checksum (unsigned)
+        shell: pwsh
+        run: |
+          $exe = "target/release/GhastLauncher.exe"
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          Write-Output "$hash  GhastLauncher.exe" | Out-File -Encoding ascii "target/release/SHA256SUMS.txt"
+          Get-Content "target/release/SHA256SUMS.txt"
+
+      - name: Upload unsigned artifact
+        id: upload_unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhastLauncher-unsigned
+          path: |
+            target/release/GhastLauncher.exe
+            target/release/SHA256SUMS.txt
+          if-no-files-found: error
+
+  sign_and_release:
+    name: Sign (SignPath) & Publish Release
+    needs: build
+    runs-on: windows-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.create_release == 'true'
+
+    steps:
+      - name: Download unsigned artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: GhastLauncher-unsigned
+          path: dist-out
+
+      # SignPath Foundation onayindan sonra GitHub repo Settings -> Secrets & Variables:
+      #   Variable: SIGNPATH_ENABLED = true
+      #   Variable: SIGNPATH_ORG_ID = <SignPath Organization ID>
+      #   Variable: SIGNPATH_PROJECT_SLUG = ghast-launcher
+      #   Secret:   SIGNPATH_API_TOKEN = <SignPath CI User API Token>
+      - name: Submit signing request to SignPath Foundation
+        if: ${{ vars.SIGNPATH_ENABLED == 'true' }}
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ needs.build.outputs.artifact_id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Prepare final release files & SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-files | Out-Null
+          $signed = Get-ChildItem -Path dist-signed -Recurse -Filter "GhastLauncher.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($signed) {
+            Copy-Item $signed.FullName "release-files/GhastLauncher.exe" -Force
+            Write-Output "Using SignPath-SIGNED GhastLauncher.exe"
+          } else {
+            Copy-Item "dist-out/GhastLauncher.exe" "release-files/GhastLauncher.exe" -Force
+            Write-Output "Using unsigned GhastLauncher.exe (SIGNPATH_ENABLED not true)"
+          }
+          $hash = (Get-FileHash "release-files/GhastLauncher.exe" -Algorithm SHA256).Hash
+          Write-Output "$hash  GhastLauncher.exe" | Out-File -Encoding ascii "release-files/SHA256SUMS.txt"
+          Get-Content "release-files/SHA256SUMS.txt"
+
+      - name: Upload final release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GhastLauncher-release
+          path: release-files/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-files/GhastLauncher.exe
+            release-files/SHA256SUMS.txt
+          generate_release_notes: true
