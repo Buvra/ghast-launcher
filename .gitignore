@@ -1,0 +1,6 @@
+/target/
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+GhastLauncher.exe.WebView2/
